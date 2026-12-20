@@ -6,6 +6,7 @@ import {
   Callout,
   Card,
   Code,
+  derived,
   EmptyState,
   Heading,
   IconButton,
@@ -40,7 +41,7 @@ import type {
   JenkinsParameterDef,
   JenkinsQueueItem
 } from './protocol'
-import './protocol'
+import { compareJobs } from './protocol'
 
 type FeedbackState = {
   tone: Tone
@@ -52,6 +53,18 @@ type MainTab = 'builds' | 'queue' | 'jobs'
 type StatusFilter = 'all' | 'building' | 'failed' | 'success' | 'favorites'
 
 const dashboardAtom = atom<JenkinsDashboardData | null>(null)
+// Keep acknowledged favorites authoritative over stale dashboard and detail snapshots.
+const favoritesAtom = atom<ReadonlySet<string> | null>(null)
+const favoritePendingAtom = atom(false)
+const jobsAtom = derived(() => {
+  const jobs = read(dashboardAtom)?.jobs ?? []
+  const favorites = read(favoritesAtom)
+  if (!favorites) return jobs
+  return jobs.map((job) => {
+    const isFavorite = favorites.has(job.fullName)
+    return job.isFavorite === isFavorite ? job : { ...job, isFavorite }
+  }).sort(compareJobs)
+})
 const loadingAtom = atom<boolean>(true)
 const mainTabAtom = atom<MainTab>('defaultViewTab', 'builds', { persist: 'plugin' })
 const statusFilterAtom = atom<StatusFilter>('statusFilter', 'all', { persist: 'plugin' })
@@ -171,6 +184,25 @@ async function loadDashboard(force = false): Promise<void> {
   }
 }
 
+function isVersionParamName(name: string): boolean {
+  const n = name.trim()
+  return /^(.*[_-])?(version|ver|tag|release)$/i.test(n) || /version/i.test(n)
+}
+
+function incrementVersion(version: string): string {
+  const trimmed = version.trim()
+  if (!trimmed) return trimmed
+  const match = /^(.*?)(\d+)([^\d]*)$/.exec(trimmed)
+  if (!match) return trimmed
+  const [, prefix, numStr, suffix] = match
+  const nextNum = parseInt(numStr, 10) + 1
+  const padded =
+    numStr.length > 1 && numStr.startsWith('0')
+      ? String(nextNum).padStart(numStr.length, '0')
+      : String(nextNum)
+  return `${prefix}${padded}${suffix}`
+}
+
 async function openJobDetail(job: JenkinsJob): Promise<void> {
   set(selectedJobAtom, job)
   set(consoleLogAtom, null)
@@ -185,6 +217,23 @@ async function openJobDetail(job: JenkinsJob): Promise<void> {
     for (const p of detail.parameters) {
       if (p.type.includes('Boolean')) {
         initialParams[p.name] = Boolean(p.defaultValue)
+      } else if (
+        !p.type.includes('Choice') &&
+        !p.type.includes('Password') &&
+        isVersionParamName(p.name)
+      ) {
+        let prevVal: string | undefined
+        for (const b of detail.builds) {
+          const val = b.parameters?.[p.name]
+          if (typeof val === 'string' && val.trim().length > 0) {
+            prevVal = val.trim()
+            break
+          }
+        }
+        if (!prevVal && p.defaultValue !== undefined) {
+          prevVal = String(p.defaultValue).trim()
+        }
+        initialParams[p.name] = prevVal ? incrementVersion(prevVal) : ''
       } else if (p.defaultValue !== undefined) {
         initialParams[p.name] = String(p.defaultValue)
       } else if (p.choices && p.choices.length > 0) {
@@ -389,11 +438,25 @@ async function handleCancelQueue(id: number, jobName: string): Promise<void> {
 }
 
 async function handleToggleFavorite(fullName: string): Promise<void> {
-  set(busyActionAtom, `fav:${fullName}`)
+  if (isAborted() || read(favoritePendingAtom)) return
+  const errorTitle = 'Failed to update favorite'
+  set(favoritePendingAtom, true)
   try {
-    await plugin.request('jenkins.toggleFavorite', { fullName })
+    const res = await plugin.request('jenkins.toggleFavorite', { fullName })
+    if (isAborted()) return
+    if (!res.ok) throw new Error('The favorite was not saved. Please try again.')
+    set(favoritesAtom, new Set(res.favorites))
+    if (read(feedbackAtom)?.title === errorTitle) set(feedbackAtom, null)
+  } catch (err) {
+    if (!isAborted()) {
+      set(feedbackAtom, {
+        tone: 'danger',
+        title: errorTitle,
+        message: err instanceof Error ? err.message : String(err)
+      })
+    }
   } finally {
-    if (!isAborted()) set(busyActionAtom, null)
+    if (!isAborted()) set(favoritePendingAtom, false)
   }
 }
 
@@ -535,6 +598,13 @@ function ParameterField({ param }: { param: JenkinsParameterDef }) {
   )
 }
 
+function formatConsoleOutput(raw: string): string {
+  return raw
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+}
+
 function ConsoleLogView({
   job,
   log
@@ -544,7 +614,7 @@ function ConsoleLogView({
 }) {
   const loading = read(consoleLoadingAtom)
   const busy = read(busyActionAtom)
-  const rawText = log.text || '(No console output yet)'
+  const rawText = formatConsoleOutput(log.text || '(No console output yet)')
   const maxChars = 14000
   const truncated = rawText.length > maxChars
   const displayText = truncated ? rawText.slice(rawText.length - maxChars) : rawText
@@ -601,7 +671,7 @@ function ConsoleLogView({
       )}
 
       <Box border={true} background="muted" radius="sm" padding="sm">
-        <Code>{displayText}</Code>
+        <Code block>{displayText}</Code>
       </Box>
     </Stack>
   )
@@ -619,6 +689,7 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
   }
 
   const activeJob = detail?.job ?? job
+  const isFavorite = read(favoritesAtom)?.has(activeJob.fullName) ?? activeJob.isFavorite
   const parameters = detail?.parameters ?? []
   const builds = detail?.builds ?? []
 
@@ -640,9 +711,10 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
           <Button
             size="xs"
             variant="ghost"
+            disabled={read(favoritePendingAtom)}
             onPress={() => void handleToggleFavorite(activeJob.fullName)}
           >
-            {activeJob.isFavorite ? '★ Starred' : '☆ Star'}
+            {isFavorite ? '★ Starred' : '☆ Star'}
           </Button>
           {activeJob.url && (
             <IconButton
@@ -750,13 +822,14 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
             <Card key={b.number}>
               <Stack gap="xs">
                 <Row justify="between" align="center">
-                  <Row gap="xs" align="center">
+                  <Row gap="xs" align="center" wrap>
                     <Text size="sm" weight="semibold">
                       #{b.number}
                     </Text>
                     <Badge tone={statusTone(b.building ? 'building' : b.result)}>
                       {b.building ? 'Building' : b.result ?? 'Pending'}
                     </Badge>
+                    {b.version && <Badge tone="neutral">{b.version}</Badge>}
                   </Row>
                   <Row gap="xs">
                     {b.building && (
@@ -812,6 +885,7 @@ function JobCard({ job }: { job: JenkinsJob }) {
             <Button
               size="xs"
               variant="ghost"
+              disabled={read(favoritePendingAtom)}
               onPress={() => void handleToggleFavorite(job.fullName)}
             >
               {job.isFavorite ? '★' : '☆'}
@@ -839,7 +913,7 @@ function JobCard({ job }: { job: JenkinsJob }) {
         <Row justify="between" align="center">
           <Text size="xs" tone="secondary">
             {last
-              ? `#${last.number} · ${last.building ? 'Running' : formatDuration(last.duration)} · ${formatRelativeTime(last.timestamp)}`
+              ? `#${last.number}${last.version ? ` · ${last.version}` : ''} · ${last.building ? 'Running' : formatDuration(last.duration)} · ${formatRelativeTime(last.timestamp)}`
               : 'No builds yet'}
           </Text>
           <Row gap="xs">
@@ -1062,7 +1136,7 @@ export default function Panel() {
   const selectedJob = read(selectedJobAtom)
   const feedback = read(feedbackAtom)
 
-  const jobs = data?.jobs ?? []
+  const jobs = read(jobsAtom)
   const queue = data?.queue ?? []
   const activeBuilds = data?.activeBuilds ?? []
   const counts = data?.counts ?? {
@@ -1412,7 +1486,10 @@ function BuildsHistoryView({
                     >
                       {compactText(shortName, 32)}
                     </Button>
-                    <Badge tone={statusTone(job.status)}>{`#${last.number} ${statusLabel(job.status)}`}</Badge>
+                    <Row gap="xs" align="center" wrap>
+                      {last.version && <Badge tone="neutral">{last.version}</Badge>}
+                      <Badge tone={statusTone(job.status)}>{`#${last.number} ${statusLabel(job.status)}`}</Badge>
+                    </Row>
                   </Row>
                   {folder && (
                     <Text size="xs" tone="secondary">

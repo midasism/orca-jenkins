@@ -34,3 +34,7 @@ orca plugin install github:oddieradhie/orca-jenkins
 4. Click **Save & Connect**.
 
 > **Disclaimer**: This is an unofficial community plugin and is not affiliated with or endorsed by the Jenkins project or the Continuous Delivery Foundation.
+
+## Contributing
+
+Pull requests are welcome. Please open an issue first to describe what you would like to change, and keep the plugin manifest (`orca-plugin.json`) version in sync with the release notes.
